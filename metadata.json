@@ -1,0 +1,6 @@
+{
+  "name": "DualDeck",
+  "description": "Dual isolated WebView browsers with simultaneous anti-ducking audio, single headphone microphone splitter with independent bus controls, and separate Quetta-compatible ZIP extension managers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

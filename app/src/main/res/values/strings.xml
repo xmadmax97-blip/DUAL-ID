@@ -1,0 +1,50 @@
+<resources>
+    <string name="app_name">DualDeck</string>
+
+    <!-- Navigation -->
+    <string name="nav_browsers">Browsers</string>
+    <string name="nav_audio">Audio</string>
+    <string name="nav_extensions">Extensions</string>
+
+    <!-- Decks -->
+    <string name="deck_a_label">Deck A</string>
+    <string name="deck_b_label">Deck B</string>
+    <string name="deck_a_short">A</string>
+    <string name="deck_b_short">B</string>
+    <string name="url_placeholder">Search or enter URL</string>
+
+    <!-- Audio Controls -->
+    <string name="no_duck_active">No-Duck Lock</string>
+    <string name="no_duck_desc">Audio stays in high-bandwidth media mode so both browsers play at full volume with zero attenuation.</string>
+    <string name="shout_boost_title">Shout Turbo 2x</string>
+    <string name="shout_boost_desc">When you shout loudly, your voice automatically boosts up to 2x louder and sends to both browsers at the exact same time.</string>
+    <string name="mic_permission_title">Enable Headphone Mic Splitter</string>
+    <string name="mic_permission_desc">Allow microphone access once so DualDeck can split your single headphone mic into separate Bus A and Bus B inputs simultaneously.</string>
+    <string name="grant_mic">Allow Mic</string>
+    <string name="mic_engine_active">Splitter Active</string>
+    <string name="mic_engine_idle">Splitter Paused</string>
+    <string name="start_splitter">Start Mic Engine</string>
+    <string name="stop_splitter">Pause Engine</string>
+    <string name="input_device_label">Microphone Source</string>
+    <string name="auto_headset">Auto (Headset Preferred)</string>
+
+    <!-- Extensions -->
+    <string name="import_zip">Import .zip</string>
+    <string name="ext_empty_title">No extensions loaded</string>
+    <string name="ext_empty_desc">Import a Quetta / Chrome Manifest V2 or V3 .zip extension exclusively for this browser deck.</string>
+    <string name="ext_compat_note">Supports content scripts (JS/CSS), URL matching, popups, and isolated chrome.storage.local per deck.</string>
+
+    <!-- Accessibility Content Descriptions -->
+    <string name="cd_back">Go back</string>
+    <string name="cd_forward">Go forward</string>
+    <string name="cd_reload">Reload page</string>
+    <string name="cd_desktop_mode">Toggle desktop site</string>
+    <string name="cd_extensions">Open deck extensions</string>
+    <string name="cd_mute_mic">Toggle microphone mute</string>
+    <string name="cd_mute_audio">Toggle audio output mute</string>
+    <string name="cd_layout_mode">Switch split layout</string>
+    <string name="cd_delete_ext">Remove extension</string>
+    <string name="cd_open_popup">Open extension popup</string>
+    <string name="cd_inspect_ext">Inspect manifest details</string>
+    <string name="cd_home">Go to start page</string>
+</resources>
