@@ -21,6 +21,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
 
 /**
@@ -38,6 +39,9 @@ class ExtensionManager(private val context: Context) {
 
     private val _extensionsB = MutableStateFlow(loadRegistry(DeckId.B))
     val extensionsB: StateFlow<List<InstalledExtension>> = _extensionsB.asStateFlow()
+
+    // In-memory cache avoids disk reads on every page load inside both browsers
+    private val fileTextCache = ConcurrentHashMap<String, String>()
 
     fun getExtensions(deckId: DeckId): List<InstalledExtension> {
         return when (deckId) {
@@ -161,6 +165,7 @@ class ExtensionManager(private val context: Context) {
     fun deleteExtension(deckId: DeckId, extId: String) {
         val target = getExtensions(deckId).firstOrNull { it.id == extId }
         if (target != null) {
+            fileTextCache.keys.removeIf { it.startsWith(target.installDirPath) }
             File(target.installDirPath).deleteRecursively()
         }
         val updated = getExtensions(deckId).filterNot { it.id == extId }
@@ -205,7 +210,9 @@ class ExtensionManager(private val context: Context) {
                 for (cssRel in spec.cssFiles) {
                     val cssFile = safeResolve(safeExtDir, cssRel) ?: continue
                     if (cssFile.exists() && cssFile.isFile) {
-                        val cssText = cssFile.readText(Charsets.UTF_8)
+                        val cssText = fileTextCache.getOrPut(cssFile.absolutePath) {
+                            cssFile.readText(Charsets.UTF_8)
+                        }
                         sb.append(
                             """
                             try {
@@ -229,7 +236,9 @@ class ExtensionManager(private val context: Context) {
                 for (jsRel in spec.jsFiles) {
                     val jsFile = safeResolve(safeExtDir, jsRel) ?: continue
                     if (jsFile.exists() && jsFile.isFile) {
-                        val jsText = jsFile.readText(Charsets.UTF_8)
+                        val jsText = fileTextCache.getOrPut(jsFile.absolutePath) {
+                            jsFile.readText(Charsets.UTF_8)
+                        }
                         sb.append("try {\n")
                         sb.append(jsText)
                         sb.append("\n} catch(err) { console.warn('[DualDeck Ext ${escapeJs(ext.name)}]', err); }\n")
@@ -616,39 +625,40 @@ class ExtensionManager(private val context: Context) {
     }
 
     companion object {
+        private val patternRegexCache = ConcurrentHashMap<String, Regex>()
+
         // Matches Chrome extension match patterns including all_urls, scheme wildcards, and subdomain globs.
         fun matchesChromePattern(pattern: String, url: String): Boolean {
             val trimmed = pattern.trim()
             if (trimmed == "<all_urls>") {
                 return url.startsWith("http://") || url.startsWith("https://")
             }
-            // Convert Chrome match pattern to regex cleanly
-            val regexStr = buildString {
-                append("^")
-                var i = 0
-                while (i < trimmed.length) {
-                    when (val ch = trimmed[i]) {
-                        '*' -> {
-                            // Special handling for `*.` subdomain wildcard
-                            if (i + 1 < trimmed.length && trimmed[i + 1] == '.') {
-                                append("(?:[^/]+\\.)?")
-                                i++
-                            } else {
-                                append(".*")
+            val regex = patternRegexCache.getOrPut(trimmed) {
+                val regexStr = buildString {
+                    append("^")
+                    var i = 0
+                    while (i < trimmed.length) {
+                        when (val ch = trimmed[i]) {
+                            '*' -> {
+                                if (i + 1 < trimmed.length && trimmed[i + 1] == '.') {
+                                    append("(?:[^/]+\\.)?")
+                                    i++
+                                } else {
+                                    append(".*")
+                                }
                             }
+                            '.', '?', '+', '^', '$', '(', ')', '[', ']', '{', '}', '|', '\\' -> {
+                                append('\\').append(ch)
+                            }
+                            else -> append(ch)
                         }
-                        '.', '?', '+', '^', '$', '(', ')', '[', ']', '{', '}', '|', '\\' -> {
-                            append('\\').append(ch)
-                        }
-                        else -> append(ch)
+                        i++
                     }
-                    i++
+                    append("$")
                 }
-                append("$")
+                Regex(regexStr, RegexOption.IGNORE_CASE)
             }
-            return runCatching {
-                Regex(regexStr, RegexOption.IGNORE_CASE).matches(url)
-            }.getOrDefault(false)
+            return runCatching { regex.matches(url) }.getOrDefault(false)
         }
     }
 }

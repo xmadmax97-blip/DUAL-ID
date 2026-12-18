@@ -26,8 +26,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.log10
@@ -309,14 +307,18 @@ class DualMicAudioEngine(private val context: Context) {
             )
         }
 
-        val chunkSamples = max(512, chosenRate / 25) // ~40ms frame latency
+        val chunkSamples = max(256, chosenRate / 50) // ~20ms ultra-low-latency frame
         val readBuf = ShortArray(chunkSamples)
         val outBufA = ShortArray(chunkSamples)
         val outBufB = ShortArray(chunkSamples)
+        val pcmBytesA = ByteArray(chunkSamples * 2)
+        val pcmBytesB = ByteArray(chunkSamples * 2)
         val waveRing = FloatArray(32)
         var waveIndex = 0
         var lastUiUpdateMs = 0L
         var shoutEnv = 0f
+        val normTanh = kotlin.math.tanh(1.15)
+        val shoutTanh = kotlin.math.tanh(1.55)
 
         captureThread = thread(start = true, name = "DualMicSplitter") {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -325,7 +327,7 @@ class DualMicAudioEngine(private val context: Context) {
                 while (isCapturing) {
                     val read = initializedRecord.read(readBuf, 0, readBuf.size)
                     if (read <= 0) {
-                        if (read < 0) Thread.sleep(10)
+                        if (read < 0) Thread.sleep(6)
                         continue
                     }
 
@@ -344,7 +346,7 @@ class DualMicAudioEngine(private val context: Context) {
                     }
                     val rmsRaw = sqrt(sumSqRaw / read) / 32768.0
 
-                    // Dynamic Shout Turbo 2x envelope follower (fast attack, smooth release)
+                    // Dynamic Shout Turbo 2x envelope follower (ultra-fast attack, smooth release)
                     val shoutThresholdRms = 0.13
                     val shoutThresholdPeak = 13500
                     val shoutTriggered = engineSnapshot.shoutBoostEnabled &&
@@ -355,54 +357,59 @@ class DualMicAudioEngine(private val context: Context) {
                             val intensity = ((max(rmsRaw / 0.28, peakRaw / 28000.0)).toFloat()).coerceIn(0.65f, 1.0f)
                             max(shoutEnv, intensity)
                         } else {
-                            (shoutEnv * 0.78f).let { if (it < 0.04f) 0f else it }
+                            (shoutEnv * 0.88f).let { if (it < 0.04f) 0f else it }
                         }
                     } else {
                         0f
                     }
-                    val shoutMult = 1.0f + shoutEnv // 1.0x normal -> up to 2.0x extra double-loud on shout
+                    val shoutMult = 1.0f + shoutEnv
+                    val isShoutFrame = shoutEnv > 0.2f
+                    val drive = if (isShoutFrame) 1.55 else 1.15
+                    val invDenom = 1.0 / (if (isShoutFrame) shoutTanh else normTanh)
 
-                    val effectiveGainA = stateBusA.micGain * shoutMult
-                    val effectiveGainB = stateBusB.micGain * shoutMult
+                    val effectiveGainA = (stateBusA.micGain * shoutMult).toDouble() / 32768.0
+                    val effectiveGainB = (stateBusB.micGain * shoutMult).toDouble() / 32768.0
+                    val muteA = stateBusA.micMuted
+                    val muteB = stateBusB.micMuted
+                    val gateA = stateBusA.micNoiseGate
+                    val gateB = stateBusB.micNoiseGate
 
                     var sumSqA = 0.0
                     var sumSqB = 0.0
-                    val gateThreshold = 420 // ~ -38 dBFS gentle noise gate
+                    val gateThreshold = 420
 
                     for (i in 0 until read) {
                         val s = readBuf[i].toInt()
                         val absS = abs(s)
 
-                        // Bus A: independent gain + shout double-loud + soft limiter
-                        val gatedA = if (stateBusA.micMuted || (stateBusA.micNoiseGate && absS < gateThreshold)) 0 else s
-                        val scaledA = softLimitBoost(gatedA, effectiveGainA, isShouting = shoutEnv > 0.2f)
+                        val scaledA = if (muteA || (gateA && absS < gateThreshold)) 0
+                        else fastSoftLimit(s, effectiveGainA, drive, invDenom)
                         outBufA[i] = scaledA.toShort()
                         sumSqA += scaledA.toDouble() * scaledA.toDouble()
 
-                        // Bus B: independent gain + shout double-loud + soft limiter
-                        val gatedB = if (stateBusB.micMuted || (stateBusB.micNoiseGate && absS < gateThreshold)) 0 else s
-                        val scaledB = softLimitBoost(gatedB, effectiveGainB, isShouting = shoutEnv > 0.2f)
+                        val scaledB = if (muteB || (gateB && absS < gateThreshold)) 0
+                        else fastSoftLimit(s, effectiveGainB, drive, invDenom)
                         outBufB[i] = scaledB.toShort()
                         sumSqB += scaledB.toDouble() * scaledB.toDouble()
                     }
 
-                    // Synchronized simultaneous dispatch so BOTH browsers transmit at the exact same moment
+                    // Synchronized zero-allocation dispatch so BOTH browsers transmit instantly together
                     val listenerA = pcmListenerA
                     val listenerB = pcmListenerB
-                    val sendA = stateBusA.webMicActive && !stateBusA.micMuted && listenerA != null
-                    val sendB = stateBusB.webMicActive && !stateBusB.micMuted && listenerB != null
+                    val sendA = stateBusA.webMicActive && !muteA && listenerA != null
+                    val sendB = stateBusB.webMicActive && !muteB && listenerB != null
                     if (sendA || sendB) {
-                        val payloadA = if (sendA) encodePcmToBase64(outBufA, read) else null
-                        val payloadB = if (sendB) encodePcmToBase64(outBufB, read) else null
+                        val payloadA = if (sendA) encodePcmFast(outBufA, read, pcmBytesA) else null
+                        val payloadB = if (sendB) encodePcmFast(outBufB, read, pcmBytesB) else null
                         mainHandler.post {
                             if (payloadA != null) listenerA?.invoke(payloadA, chosenRate)
                             if (payloadB != null) listenerB?.invoke(payloadB, chosenRate)
                         }
                     }
 
-                    // Throttle UI meter updates to ~25 fps
+                    // Throttle UI meter updates to ~18 fps to keep WebView scrolling silky smooth
                     val now = System.currentTimeMillis()
-                    if (now - lastUiUpdateMs >= 40L) {
+                    if (now - lastUiUpdateMs >= 55L) {
                         lastUiUpdateMs = now
                         val rmsA = sqrt(sumSqA / read) / 32768.0
                         val rmsB = sqrt(sumSqB / read) / 32768.0
@@ -572,20 +579,28 @@ class DualMicAudioEngine(private val context: Context) {
         }
     }
 
-    private fun softLimitBoost(sample: Int, gain: Float, isShouting: Boolean = false): Int {
-        if (sample == 0 || gain <= 0f) return 0
-        val normalized = (sample / 32768.0) * gain
-        // Slightly punchier presence curve when shouting so voice cuts straight through clearly
-        val drive = if (isShouting) 1.55 else 1.15
-        val limited = kotlin.math.tanh(normalized * drive) / kotlin.math.tanh(drive)
+    private fun fastSoftLimit(sample: Int, gainDiv32768: Double, drive: Double, invDenom: Double): Int {
+        if (sample == 0 || gainDiv32768 <= 0.0) return 0
+        val x = sample * gainDiv32768 * drive
+        // Fast rational tanh approximation for ultra-low CPU load in the 20ms hot loop
+        val limited = when {
+            x > 3.0 -> 1.0
+            x < -3.0 -> -1.0
+            else -> {
+                val x2 = x * x
+                (x * (27.0 + x2) / (27.0 + 9.0 * x2)) * invDenom
+            }
+        }
         return (limited * 32767.0).toInt().coerceIn(-32767, 32767)
     }
 
-    private fun encodePcmToBase64(samples: ShortArray, count: Int): String {
-        val byteBuf = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
+    private fun encodePcmFast(samples: ShortArray, count: Int, scratch: ByteArray): String {
+        var j = 0
         for (i in 0 until count) {
-            byteBuf.putShort(samples[i])
+            val s = samples[i].toInt()
+            scratch[j++] = (s and 0xFF).toByte()
+            scratch[j++] = ((s ushr 8) and 0xFF).toByte()
         }
-        return Base64.encodeToString(byteBuf.array(), Base64.NO_WRAP)
+        return Base64.encodeToString(scratch, 0, j, Base64.NO_WRAP)
     }
 }

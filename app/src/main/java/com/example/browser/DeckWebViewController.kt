@@ -69,11 +69,12 @@ class DeckWebViewController(
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
+            setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
 
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
-                databaseEnabled = true
+                cacheMode = WebSettings.LOAD_DEFAULT
                 mediaPlaybackRequiresUserGesture = false
                 loadWithOverviewMode = true
                 useWideViewPort = true
@@ -85,6 +86,7 @@ class DeckWebViewController(
                 allowContentAccess = true
                 javaScriptCanOpenWindowsAutomatically = false
                 userAgentString = mobileUserAgent
+                offscreenPreRaster = true
             }
 
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)

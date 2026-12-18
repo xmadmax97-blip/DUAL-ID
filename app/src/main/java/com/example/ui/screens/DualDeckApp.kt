@@ -77,9 +77,6 @@ fun DualDeckApp(
     val destination by viewModel.destination.collectAsStateWithLifecycle()
     val layoutMode by viewModel.layoutMode.collectAsStateWithLifecycle()
     val splitRatio by viewModel.splitRatio.collectAsStateWithLifecycle()
-    val audioState by viewModel.audioState.collectAsStateWithLifecycle()
-    val busA by viewModel.busA.collectAsStateWithLifecycle()
-    val busB by viewModel.busB.collectAsStateWithLifecycle()
     val deckAState by viewModel.deckAState.collectAsStateWithLifecycle()
     val deckBState by viewModel.deckBState.collectAsStateWithLifecycle()
     val extensionsA by viewModel.extensionsA.collectAsStateWithLifecycle()
@@ -96,8 +93,8 @@ fun DualDeckApp(
     }
 
     // Start the single-mic engine automatically once permission is already granted
-    LaunchedEffect(audioState.hasMicPermission) {
-        if (audioState.hasMicPermission && !audioState.isRunning) {
+    LaunchedEffect(Unit) {
+        if (viewModel.audioEngine.checkPermission() && !viewModel.audioState.value.isRunning) {
             viewModel.audioEngine.startEngine()
         }
     }
@@ -201,7 +198,7 @@ fun DualDeckApp(
                     BrowserDeckPane(
                         controller = viewModel.deckAController,
                         deckState = deckAState,
-                        busState = busA,
+                        busStateFlow = viewModel.busA,
                         installedExtCount = extensionsA.count { it.enabled },
                         isExpanded = layoutMode == SplitLayoutMode.FULL_A,
                         bookmarks = viewModel.quickBookmarks,
@@ -221,7 +218,7 @@ fun DualDeckApp(
                     BrowserDeckPane(
                         controller = viewModel.deckBController,
                         deckState = deckBState,
-                        busState = busB,
+                        busStateFlow = viewModel.busB,
                         installedExtCount = extensionsB.count { it.enabled },
                         isExpanded = layoutMode == SplitLayoutMode.FULL_B,
                         bookmarks = viewModel.quickBookmarks,
@@ -277,75 +274,11 @@ fun DualDeckApp(
                         Column(modifier = Modifier.fillMaxSize()) {
                             paneA(Modifier.weight(splitRatio).fillMaxWidth())
 
-                            // Draggable horizontal studio divider console
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .background(SlateElevated)
-                                    .border(0.5.dp, HairlineBorder)
-                                    .pointerInput(totalMainPx) {
-                                        detectDragGestures { change, dragAmount ->
-                                            change.consume()
-                                            viewModel.updateSplitRatio(dragAmount.y / totalMainPx)
-                                        }
-                                    }
-                                    .padding(horizontal = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Lock,
-                                        contentDescription = null,
-                                        tint = if (audioState.noDuckLockActive) SignalEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text(
-                                        text = if (audioState.noDuckLockActive) "NO-DUCK" else "STANDARD",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (audioState.noDuckLockActive) SignalEmerald else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-
-                                Icon(
-                                    imageVector = Icons.Rounded.DragHandle,
-                                    contentDescription = "Drag to resize browsers",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
-
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    val both2x = busA.outputVolume >= 1.95f && busB.outputVolume >= 1.95f
-                                    Text(
-                                        text = when {
-                                            audioState.isShouting -> "SHOUT 2x LIVE"
-                                            audioState.isRunning && both2x -> "MIC 1→2 · 2x"
-                                            audioState.isRunning -> "MIC 1→2"
-                                            both2x -> "OUT 2x"
-                                            else -> "MIC IDLE"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = when {
-                                            audioState.isShouting -> DeckBAmber
-                                            audioState.isRunning || both2x -> DeckACyan
-                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                        }
-                                    )
-                                    IconButton(
-                                        onClick = { viewModel.cycleLayoutMode() },
-                                        modifier = Modifier.testTag("divider_cycle_layout")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.ViewAgenda,
-                                            contentDescription = stringResource(R.string.cd_layout_mode),
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                }
-                            }
+                            // Draggable horizontal studio divider console (scoped state avoids root recompositions)
+                            DividerConsoleBar(
+                                viewModel = viewModel,
+                                totalMainPx = totalMainPx
+                            )
 
                             paneB(Modifier.weight(1f - splitRatio).fillMaxWidth())
                         }
@@ -355,6 +288,9 @@ fun DualDeckApp(
 
             // Secondary screens overlaid so WebViews stay live underneath
             if (destination == AppDestination.AUDIO) {
+                val audioState by viewModel.audioState.collectAsStateWithLifecycle()
+                val busA by viewModel.busA.collectAsStateWithLifecycle()
+                val busB by viewModel.busB.collectAsStateWithLifecycle()
                 AudioMixerScreen(
                     audioState = audioState,
                     busA = busA,
@@ -400,3 +336,83 @@ fun DualDeckApp(
         }
     }
 }
+
+@Composable
+private fun DividerConsoleBar(
+    viewModel: DualDeckViewModel,
+    totalMainPx: Float
+) {
+    val audioState by viewModel.audioState.collectAsStateWithLifecycle()
+    val busA by viewModel.busA.collectAsStateWithLifecycle()
+    val busB by viewModel.busB.collectAsStateWithLifecycle()
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .background(SlateElevated)
+            .border(0.5.dp, HairlineBorder)
+            .pointerInput(totalMainPx) {
+                detectDragGestures { change, dragAmount ->
+                    change.consume()
+                    viewModel.updateSplitRatio(dragAmount.y / totalMainPx)
+                }
+            }
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = null,
+                tint = if (audioState.noDuckLockActive) SignalEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(13.dp)
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+                text = if (audioState.noDuckLockActive) "NO-DUCK" else "STANDARD",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (audioState.noDuckLockActive) SignalEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        Icon(
+            imageVector = Icons.Rounded.DragHandle,
+            contentDescription = "Drag to resize browsers",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
+        )
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val both2x = busA.outputVolume >= 1.95f && busB.outputVolume >= 1.95f
+            Text(
+                text = when {
+                    audioState.isShouting -> "SHOUT 2x LIVE"
+                    audioState.isRunning && both2x -> "MIC 1→2 · 2x"
+                    audioState.isRunning -> "MIC 1→2"
+                    both2x -> "OUT 2x"
+                    else -> "MIC IDLE"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = when {
+                    audioState.isShouting -> DeckBAmber
+                    audioState.isRunning || both2x -> DeckACyan
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+            IconButton(
+                onClick = { viewModel.cycleLayoutMode() },
+                modifier = Modifier.testTag("divider_cycle_layout")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ViewAgenda,
+                    contentDescription = stringResource(R.string.cd_layout_mode),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+

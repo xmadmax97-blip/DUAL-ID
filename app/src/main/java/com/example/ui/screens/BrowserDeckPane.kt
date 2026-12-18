@@ -48,6 +48,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,7 +85,7 @@ import com.example.ui.theme.SlateSurface
 fun BrowserDeckPane(
     controller: DeckWebViewController,
     deckState: BrowserDeckState,
-    busState: DeckBusState,
+    busStateFlow: StateFlow<DeckBusState>,
     installedExtCount: Int,
     isExpanded: Boolean,
     bookmarks: List<QuickBookmark>,
@@ -265,7 +268,8 @@ fun BrowserDeckPane(
             )
         }
 
-        // Compact audio & browser action strip
+        // Compact audio & browser action strip (scoped collection avoids recomposing WebView)
+        val busState by busStateFlow.collectAsStateWithLifecycle()
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -369,7 +373,7 @@ fun BrowserDeckPane(
                 DeckStartPage(
                     deckId = deckState.deckId,
                     installedExtCount = installedExtCount,
-                    busState = busState,
+                    busMuted = busState.micMuted,
                     bookmarks = bookmarks,
                     onSelectBookmark = { url -> controller.loadUrl(url) },
                     onOpenExtensions = onOpenExtensions
@@ -383,7 +387,7 @@ fun BrowserDeckPane(
 private fun DeckStartPage(
     deckId: DeckId,
     installedExtCount: Int,
-    busState: DeckBusState,
+    busMuted: Boolean,
     bookmarks: List<QuickBookmark>,
     onSelectBookmark: (String) -> Unit,
     onOpenExtensions: () -> Unit
@@ -503,7 +507,7 @@ private fun DeckStartPage(
             }
         }
 
-        if (busState.micMuted) {
+        if (busMuted) {
             Text(
                 text = "Bus ${deckId.shortLabel} mic is muted — tap mic icon above to send audio.",
                 style = MaterialTheme.typography.bodySmall,

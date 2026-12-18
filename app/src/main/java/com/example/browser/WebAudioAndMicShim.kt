@@ -6,8 +6,8 @@ import com.example.model.DeckId
  * Generates the JavaScript bridge injected into each WebView deck to:
  * 1) Prevent browser audio ducking or pausing when both browsers play simultaneously.
  * 2) Amplify browser output volume up to 2x (200%) via Web Audio GainNode + DynamicsCompressor limiter.
- * 3) Route the single Android headphone microphone PCM feed into a live Web Audio
- *    MediaStream via navigator.mediaDevices.getUserMedia with zero mic contention.
+ * 3) Route the single Android headphone microphone PCM feed into an ultra-low-latency (512-sample)
+ *    Web Audio MediaStream with smart added-node-only MutationObserver for smooth SPA browsing.
  */
 object WebAudioAndMicShim {
 
@@ -43,13 +43,15 @@ object WebAudioAndMicShim {
           function ensureBoostContext() {
             if (!OrigAudioContext) return null;
             if (!boostCtx || boostCtx.state === 'closed') {
-              boostCtx = new OrigAudioContext();
+              boostCtx = new OrigAudioContext({ latencyHint: 'interactive' });
             }
             if (boostCtx.state === 'suspended') {
               boostCtx.resume().catch(() => {});
             }
             return boostCtx;
           }
+
+          const nativeVolDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume');
 
           // --- 1. Output Volume 2x Boost & Anti-Ducking Guard ---
           function applyMediaVolume(el) {
@@ -58,8 +60,6 @@ object WebAudioAndMicShim {
               const base = el.__ddUserVol !== undefined ? el.__ddUserVol : 1;
               const combined = base * target;
 
-              // Always clamp native HTMLMediaElement.volume to [0, 1]
-              const nativeDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume');
               if (combined > 1.01) {
                 const ctx = ensureBoostContext();
                 if (ctx && !window.__ddBoostedMedia.has(el)) {
@@ -71,35 +71,34 @@ object WebAudioAndMicShim {
                     limiter.threshold.value = -3;
                     limiter.knee.value = 12;
                     limiter.ratio.value = 8;
-                    limiter.attack.value = 0.003;
-                    limiter.release.value = 0.15;
+                    limiter.attack.value = 0.002;
+                    limiter.release.value = 0.12;
                     gainNode.gain.value = combined;
                     src.connect(gainNode);
                     gainNode.connect(limiter);
                     limiter.connect(ctx.destination);
                     window.__ddBoostedMedia.set(el, gainNode);
                     window.__ddMasterGains.push(gainNode);
-                    nativeDesc.set.call(el, 1);
+                    nativeVolDesc.set.call(el, 1);
                     return;
                   } catch (err) {
-                    // CORS-restricted element: keep native max volume without silencing it
                     window.__ddBoostedMedia.set(el, null);
                   }
                 }
                 const existingGain = window.__ddBoostedMedia.get(el);
                 if (existingGain) {
                   existingGain.gain.value = combined;
-                  nativeDesc.set.call(el, 1);
+                  nativeVolDesc.set.call(el, 1);
                 } else {
-                  nativeDesc.set.call(el, Math.min(1, combined));
+                  nativeVolDesc.set.call(el, Math.min(1, combined));
                 }
               } else {
                 const existingGain = window.__ddBoostedMedia.get(el);
                 if (existingGain) {
                   existingGain.gain.value = combined;
-                  nativeDesc.set.call(el, 1);
+                  nativeVolDesc.set.call(el, 1);
                 } else {
-                  nativeDesc.set.call(el, Math.max(0, Math.min(1, combined)));
+                  nativeVolDesc.set.call(el, Math.max(0, Math.min(1, combined)));
                 }
               }
             } catch (e) {}
@@ -107,18 +106,19 @@ object WebAudioAndMicShim {
 
           window.__ddSetOutputVolume = function(vol) {
             window.__ddOutputVolume = Math.max(0, Math.min(2, Number(vol)));
-            document.querySelectorAll('audio,video').forEach(el => applyMediaVolume(el));
-            window.__ddMasterGains.forEach(g => {
-              try { g.gain.value = window.__ddOutputVolume; } catch(e){}
-            });
+            const els = document.querySelectorAll('audio,video');
+            for (let i = 0; i < els.length; i++) applyMediaVolume(els[i]);
+            const gains = window.__ddMasterGains;
+            for (let i = 0; i < gains.length; i++) {
+              try { gains[i].gain.value = window.__ddOutputVolume; } catch(e){}
+            }
           };
 
           try {
-            const origVolDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume');
-            if (origVolDesc && origVolDesc.set && origVolDesc.get) {
+            if (nativeVolDesc && nativeVolDesc.set && nativeVolDesc.get) {
               Object.defineProperty(HTMLMediaElement.prototype, 'volume', {
                 configurable: true,
-                get: function() { return this.__ddUserVol !== undefined ? this.__ddUserVol : origVolDesc.get.call(this); },
+                get: function() { return this.__ddUserVol !== undefined ? this.__ddUserVol : nativeVolDesc.get.call(this); },
                 set: function(v) {
                   this.__ddUserVol = Math.max(0, Math.min(1, Number(v)));
                   applyMediaVolume(this);
@@ -134,9 +134,10 @@ object WebAudioAndMicShim {
             };
           } catch (e) {}
 
-          // --- 2. Single-Headphone-Mic Virtual MediaStream Bridge ---
-          const ringCapacity = 48000 * 2;
-          const ringBuffer = new Float32Array(ringCapacity);
+          // --- 2. Ultra-Low-Latency Single-Headphone-Mic Bridge ---
+          const ringCap = 16384; // power-of-2 ring buffer for fast bitmask indexing (~340ms max)
+          const ringMask = ringCap - 1;
+          const ringBuffer = new Float32Array(ringCap);
           let writeIdx = 0;
           let readIdx = 0;
           let available = 0;
@@ -151,16 +152,15 @@ object WebAudioAndMicShim {
               const bin = atob(base64Pcm);
               const len = bin.length >> 1;
               for (let i = 0; i < len; i++) {
-                const lo = bin.charCodeAt(i * 2);
-                const hi = bin.charCodeAt(i * 2 + 1);
-                let val = (hi << 8) | lo;
+                const idx = i << 1;
+                let val = (bin.charCodeAt(idx + 1) << 8) | bin.charCodeAt(idx);
                 if (val >= 0x8000) val -= 0x10000;
-                ringBuffer[writeIdx] = val / 32768.0;
-                writeIdx = (writeIdx + 1) % ringCapacity;
-                if (available < ringCapacity) {
+                ringBuffer[writeIdx] = val * 0.000030517578125; // /32768.0
+                writeIdx = (writeIdx + 1) & ringMask;
+                if (available < ringCap) {
                   available++;
                 } else {
-                  readIdx = (readIdx + 1) % ringCapacity;
+                  readIdx = (readIdx + 1) & ringMask;
                 }
               }
             } catch (e) {}
@@ -171,25 +171,26 @@ object WebAudioAndMicShim {
               throw new Error('Web Audio API unavailable');
             }
             if (!micCtx || micCtx.state === 'closed') {
-              micCtx = new OrigAudioContext();
+              micCtx = new OrigAudioContext({ latencyHint: 'interactive' });
             }
             if (micCtx.state === 'suspended') {
               micCtx.resume().catch(() => {});
             }
-            const bufferSize = 2048;
-            const processor = micCtx.createScriptProcessor(bufferSize, 1, 1);
+            // 512-sample buffer (~10ms) for instant voice transmission
+            const processor = micCtx.createScriptProcessor(512, 1, 1);
             const dest = micCtx.createMediaStreamDestination();
             const ratio = srcSampleRate / micCtx.sampleRate;
             let phase = 0;
 
             processor.onaudioprocess = function(ev) {
               const out = ev.outputBuffer.getChannelData(0);
-              for (let i = 0; i < out.length; i++) {
+              const n = out.length;
+              for (let i = 0; i < n; i++) {
                 if (available > 1) {
                   out[i] = ringBuffer[readIdx];
                   phase += ratio;
                   while (phase >= 1 && available > 0) {
-                    readIdx = (readIdx + 1) % ringCapacity;
+                    readIdx = (readIdx + 1) & ringMask;
                     available--;
                     phase -= 1;
                   }
@@ -199,7 +200,6 @@ object WebAudioAndMicShim {
               }
             };
 
-            // Connect processor -> dest (never to speakers to prevent feedback!)
             processor.connect(dest);
             activeStreams++;
             if (window.DualDeckBridge && window.DualDeckBridge.onWebMicRequested) {
@@ -262,10 +262,23 @@ object WebAudioAndMicShim {
             return filtered;
           };
 
-          // Observe dynamically added media elements
+          // Fast MutationObserver: inspect only added media nodes instead of full querySelectorAll scans
           try {
-            const obs = new MutationObserver(() => {
-              document.querySelectorAll('audio,video').forEach(el => applyMediaVolume(el));
+            const obs = new MutationObserver((mutations) => {
+              for (let m = 0; m < mutations.length; m++) {
+                const added = mutations[m].addedNodes;
+                for (let j = 0; j < added.length; j++) {
+                  const node = added[j];
+                  if (node.nodeType !== 1) continue;
+                  const tag = node.tagName;
+                  if (tag === 'AUDIO' || tag === 'VIDEO') {
+                    applyMediaVolume(node);
+                  } else if (node.querySelectorAll && node.firstElementChild) {
+                    const nested = node.querySelectorAll('audio,video');
+                    for (let k = 0; k < nested.length; k++) applyMediaVolume(nested[k]);
+                  }
+                }
+              }
             });
             obs.observe(document.documentElement || document, { childList: true, subtree: true });
           } catch (e) {}
